@@ -5,6 +5,10 @@
   Actuators: passive buzzer (D8), LCD 1602 I2C (SDA = D2, SCL = D1, address 0x27)
   Cloud:     Supabase REST API - tables "readings", "commands", "alerts"
 
+  Alarm logic: the buzzer sounds automatically on WARNING / DANGER.
+  From the website you can SILENCE a running alarm (e.g. a false alarm from a torch or sunlight)
+  and TEST the alarm. A silence lasts until the kitchen has been safe for 30 seconds.
+
   Libraries (Arduino IDE -> Library Manager):
     - LiquidCrystal I2C  (Frank de Brabander)
     - DHT sensor library (Adafruit) + Adafruit Unified Sensor
@@ -48,6 +52,8 @@ const unsigned long SENSOR_INTERVAL     = 2000;   // read sensors, update LCD an
 const unsigned long UPLOAD_INTERVAL     = 10000;  // send a reading to Supabase
 const unsigned long COMMAND_INTERVAL    = 3000;   // check the website's commands
 const unsigned long WIFI_RETRY_INTERVAL = 15000;  // retry Wi-Fi if disconnected
+const unsigned long SILENCE_RESET_AFTER = 30000;  // silence ends after 30 s of SAFE
+const unsigned long TEST_ALARM_LENGTH   = 1500;   // length of the test beep
 
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 DHT dht(DHT_PIN, DHT_TYPE);
@@ -64,9 +70,11 @@ Status status     = SAFE;
 Status lastStatus = SAFE;
 
 // Commands from the website (commands table, row id = 1)
-String mode = "auto";       // "auto" = react to sensors, "manual" = website controls the buzzer
-bool   buzzerCommand = false;
-String lcdMessage = "";
+bool   alarmSilenced = false;   // website pressed "Silence alarm"
+String lcdMessage = "";         // text shown on the LCD while the kitchen is safe
+
+unsigned long lastNotSafe = 0;  // last time the status was WARNING or DANGER
+unsigned long testUntil   = 0;  // a test beep is playing until this time
 
 unsigned long lastSensorRead  = 0;
 unsigned long lastUpload      = 0;
@@ -118,7 +126,10 @@ bool supabaseRequest(const String& method, const String& path, const String& bod
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Prefer", "return=minimal");
 
-  int code = (method == "POST") ? http.POST(body) : http.GET();
+  int code;
+  if (method == "POST")       code = http.POST(body);
+  else if (method == "PATCH") code = http.sendRequest("PATCH", body);
+  else                        code = http.GET();
   bool ok = code >= 200 && code < 300;
 
   if (ok && response != nullptr) {
@@ -156,17 +167,11 @@ void updateStatus() {
 }
 
 void updateBuzzer() {
-  if (mode == "manual") {
-    if (buzzerCommand) tone(BUZZER_PIN, 1500, 400);  // alarm switched on from the website
-    else noTone(BUZZER_PIN);
-    return;
-  }
+  if (millis() < testUntil) return;  // let a test beep finish
 
-  // Automatic mode: sound depends on the status. "Buzzer ON" from the website works as an alarm test.
-  if (status == DANGER)       tone(BUZZER_PIN, 2000, 600);  // long, high beep every 2 s
-  else if (status == WARNING) tone(BUZZER_PIN, 1000, 150);  // short, lower beep every 2 s
-  else if (buzzerCommand)     tone(BUZZER_PIN, 1500, 400);  // test alarm
-  else                        noTone(BUZZER_PIN);
+  if (status == DANGER && !alarmSilenced)       tone(BUZZER_PIN, 2000, 600);  // long, high beep every 2 s
+  else if (status == WARNING && !alarmSilenced) tone(BUZZER_PIN, 1000, 150);  // short, lower beep every 2 s
+  else                                          noTone(BUZZER_PIN);
 }
 
 void updateLcd() {
@@ -178,10 +183,12 @@ void updateLcd() {
   }
 
   String line2;
+  bool hot = !isnan(temperature) && temperature >= TEMP_WARNING;
   if (status == DANGER) {
-    line2 = "FIRE! DANGER";
+    line2 = alarmSilenced ? "FIRE! (muted)" : "FIRE! DANGER";
   } else if (status == WARNING) {
-    line2 = (!isnan(temperature) && temperature >= TEMP_WARNING) ? "WARNING: HOT" : "WARNING: LIGHT";
+    if (alarmSilenced) line2 = hot ? "HOT (muted)" : "LIGHT (muted)";
+    else               line2 = hot ? "WARNING: HOT" : "WARNING: LIGHT";
   } else if (lcdMessage.length() > 0) {
     line2 = lcdMessage;  // message sent from the website
   } else {
@@ -193,12 +200,12 @@ void updateLcd() {
 }
 
 void printSerial() {
-  Serial.printf("T=%.1fC H=%.0f%% light=%d flame=%s window=%s status=%s mode=%s buzzer=%s wifi=%s\n",
+  Serial.printf("T=%.1fC H=%.0f%% light=%d flame=%s window=%s status=%s alarm=%s wifi=%s\n",
                 temperature, humidity, lightLevel,
                 flameDetected ? "YES" : "no",
                 windowOpen ? "open" : "closed",
-                statusText(status), mode.c_str(),
-                buzzerCommand ? "ON" : "off",
+                statusText(status),
+                alarmSilenced ? "muted" : "armed",
                 wifiConnected() ? "on" : "off");
 }
 
@@ -242,7 +249,7 @@ void sendAlert() {
 
 void fetchCommands() {
   String response;
-  if (!supabaseRequest("GET", "commands?id=eq.1&select=mode,buzzer,lcd_message", "", &response)) return;
+  if (!supabaseRequest("GET", "commands?id=eq.1&select=silenced,test_alarm,lcd_message", "", &response)) return;
 
   JsonDocument doc;
   if (deserializeJson(doc, response)) {
@@ -252,18 +259,32 @@ void fetchCommands() {
   JsonObject cmd = doc[0];
   if (cmd.isNull()) return;
 
-  String newMode   = String(cmd["mode"] | "auto");
-  bool   newBuzzer = cmd["buzzer"] | false;
-  String newMsg    = String(cmd["lcd_message"] | "");
+  bool   newSilenced = cmd["silenced"] | false;
+  bool   testAlarm   = cmd["test_alarm"] | false;
+  String newMsg      = String(cmd["lcd_message"] | "");
 
-  bool changed = (newMode != mode) || (newBuzzer != buzzerCommand) || (newMsg != lcdMessage);
-  mode = newMode;
-  buzzerCommand = newBuzzer;
+  bool changed = (newSilenced != alarmSilenced) || (newMsg != lcdMessage);
+  alarmSilenced = newSilenced;
   lcdMessage = newMsg;
 
+  // "Test alarm" from the website: one long beep, then reset the request
+  if (testAlarm) {
+    Serial.println("Test alarm requested from the website");
+    tone(BUZZER_PIN, 1500, TEST_ALARM_LENGTH);
+    testUntil = millis() + TEST_ALARM_LENGTH + 100;
+    supabaseRequest("PATCH", "commands?id=eq.1", "{\"test_alarm\":false}", nullptr);
+  }
+
+  // A silence only covers the current alarm: clear it once the kitchen has been safe for 30 s
+  if (alarmSilenced && status == SAFE && millis() - lastNotSafe >= SILENCE_RESET_AFTER) {
+    alarmSilenced = false;
+    changed = true;
+    supabaseRequest("PATCH", "commands?id=eq.1", "{\"silenced\":false}", nullptr);
+    Serial.println("Silence cleared: the kitchen has been safe for 30 s");
+  }
+
   if (changed) {
-    Serial.printf("New command: mode=%s buzzer=%s lcd=\"%s\"\n",
-                  mode.c_str(), buzzerCommand ? "ON" : "off", lcdMessage.c_str());
+    Serial.printf("New command: alarm=%s lcd=\"%s\"\n", alarmSilenced ? "muted" : "armed", lcdMessage.c_str());
     updateBuzzer();  // react straight away instead of waiting for the next sensor round
     updateLcd();
   }
@@ -308,6 +329,7 @@ void loop() {
     lastSensorRead = now;
     readSensors();
     updateStatus();
+    if (status != SAFE) lastNotSafe = millis();
     updateBuzzer();
     updateLcd();
     printSerial();
