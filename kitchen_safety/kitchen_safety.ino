@@ -21,10 +21,10 @@
 #include <ArduinoJson.h>
 
 // ---------------- Fill these in ----------------
-const char* WIFI_SSID     = "YOUR_WIFI_NAME";      // must be a 2.4 GHz network
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-const char* SUPABASE_URL  = "https://YOUR-PROJECT.supabase.co";
-const char* SUPABASE_KEY  = "YOUR_SUPABASE_ANON_OR_PUBLISHABLE_KEY";
+const char* WIFI_SSID     = "Sohibjon's S26 Ultra";      // must be a 2.4 GHz network
+const char* WIFI_PASSWORD = "123456789";
+const char* SUPABASE_URL  = "https://ujbyuuvwinqczcudiaim.supabase.co";
+const char* SUPABASE_KEY  = "sb_publishable_7TahX0fftoqPTYYRmJkQpw_uVCXb9I2";
 
 // ---------------- Pins ----------------
 #define DHT_PIN     D4
@@ -36,7 +36,7 @@ const char* SUPABASE_KEY  = "YOUR_SUPABASE_ANON_OR_PUBLISHABLE_KEY";
 
 // ---------------- Sensor behaviour ----------------
 // Check these with the DigitalReadSerial test and flip LOW/HIGH if needed.
-const int FLAME_DETECTED_VALUE = LOW;  // value on D6 when the flame sensor sees a flame / IR
+const int FLAME_DETECTED_VALUE = HIGH;  // value on D6 when the flame sensor sees a flame / IR
 const int MAGNET_NEAR_VALUE    = LOW;  // value on D5 when the magnet is near (= window closed)
 
 // ---------------- Thresholds ----------------
@@ -193,11 +193,12 @@ void updateLcd() {
 }
 
 void printSerial() {
-  Serial.printf("T=%.1fC H=%.0f%% light=%d flame=%s window=%s status=%s mode=%s wifi=%s\n",
+  Serial.printf("T=%.1fC H=%.0f%% light=%d flame=%s window=%s status=%s mode=%s buzzer=%s wifi=%s\n",
                 temperature, humidity, lightLevel,
                 flameDetected ? "YES" : "no",
                 windowOpen ? "open" : "closed",
                 statusText(status), mode.c_str(),
+                buzzerCommand ? "ON" : "off",
                 wifiConnected() ? "on" : "off");
 }
 
@@ -251,9 +252,21 @@ void fetchCommands() {
   JsonObject cmd = doc[0];
   if (cmd.isNull()) return;
 
-  mode          = String(cmd["mode"] | "auto");
-  buzzerCommand = cmd["buzzer"] | false;
-  lcdMessage    = String(cmd["lcd_message"] | "");
+  String newMode   = String(cmd["mode"] | "auto");
+  bool   newBuzzer = cmd["buzzer"] | false;
+  String newMsg    = String(cmd["lcd_message"] | "");
+
+  bool changed = (newMode != mode) || (newBuzzer != buzzerCommand) || (newMsg != lcdMessage);
+  mode = newMode;
+  buzzerCommand = newBuzzer;
+  lcdMessage = newMsg;
+
+  if (changed) {
+    Serial.printf("New command: mode=%s buzzer=%s lcd=\"%s\"\n",
+                  mode.c_str(), buzzerCommand ? "ON" : "off", lcdMessage.c_str());
+    updateBuzzer();  // react straight away instead of waiting for the next sensor round
+    updateLcd();
+  }
 }
 
 // ---------------- Main ----------------
