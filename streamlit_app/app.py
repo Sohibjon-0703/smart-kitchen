@@ -1,6 +1,7 @@
 """Smart Kitchen Safety Monitor - Streamlit dashboard with a Supabase backend.
 
 Pages: live dashboard, remote control (incl. voice commands), history and analysis.
+No login: the app uses the Supabase publishable key, limited by row-level security policies.
 Secrets needed (.streamlit/secrets.toml or Streamlit Cloud secrets): SUPABASE_URL, SUPABASE_KEY
 """
 
@@ -24,11 +25,10 @@ OFFLINE_AFTER_SECONDS = 60
 
 # ---------------------------------------------------------------- Supabase
 
+@st.cache_resource
 def client():
-    """One Supabase client per browser session, so each user keeps their own login."""
-    if "sb" not in st.session_state:
-        st.session_state.sb = create_client(SUPABASE_URL, SUPABASE_KEY)
-    return st.session_state.sb
+    """One shared Supabase client for the whole app."""
+    return create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
 def latest_reading():
@@ -66,7 +66,16 @@ def get_commands():
 
 def update_commands(**fields):
     fields["updated_at"] = datetime.now(timezone.utc).isoformat()
-    client().table("commands").update(fields).eq("id", 1).execute()
+    try:
+        res = client().table("commands").update(fields).eq("id", 1).execute()
+    except Exception as e:
+        st.error(f"Could not send the command: {e}")
+        return False
+    if not res.data:
+        st.error("The command was not saved (0 rows changed). Check the 'public updates commands' "
+                 "policy and the grants in Supabase.")
+        return False
+    return True
 
 
 # ---------------------------------------------------------------- Voice
@@ -127,37 +136,13 @@ def run_voice_command(text):
     return ""
 
 
-# ---------------------------------------------------------------- Login
-
-def login_page():
-    st.title("🔥 Smart Kitchen Safety Monitor")
-    st.write("Log in to monitor and control your kitchen.")
-    with st.form("login"):
-        email = st.text_input("Email")
-        password = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Log in", type="primary")
-    if submitted:
-        try:
-            res = client().auth.sign_in_with_password({"email": email, "password": password})
-            client().postgrest.auth(res.session.access_token)
-            st.session_state.user = res.user.email
-            st.rerun()
-        except Exception:
-            st.error("Login failed. Check your email and password.")
-
+# ---------------------------------------------------------------- Sidebar
 
 def sidebar():
     with st.sidebar:
-        st.write(f"Logged in as **{st.session_state.user}**")
+        st.header("Settings")
         st.toggle("Spoken alerts", key="voice_alerts",
                   help="Reads new alerts aloud. Click anywhere on the page once so the browser allows sound.")
-        if st.button("Log out"):
-            try:
-                client().auth.sign_out()
-            except Exception:
-                pass
-            st.session_state.clear()
-            st.rerun()
 
 
 # ---------------------------------------------------------------- Pages
@@ -341,15 +326,12 @@ def history_page():
 
 # ---------------------------------------------------------------- App
 
-if "user" not in st.session_state:
-    login_page()
-else:
-    sidebar()
-    st.title("🔥 Smart Kitchen Safety Monitor")
-    tab_live, tab_control, tab_history = st.tabs(["Dashboard", "Remote control", "History & analysis"])
-    with tab_live:
-        dashboard_page()
-    with tab_control:
-        control_page()
-    with tab_history:
-        history_page()
+sidebar()
+st.title("🔥 Smart Kitchen Safety Monitor")
+tab_live, tab_control, tab_history = st.tabs(["Dashboard", "Remote control", "History & analysis"])
+with tab_live:
+    dashboard_page()
+with tab_control:
+    control_page()
+with tab_history:
+    history_page()
