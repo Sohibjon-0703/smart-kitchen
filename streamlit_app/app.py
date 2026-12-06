@@ -118,18 +118,16 @@ def run_voice_command(text):
     if "clear" in text and ("display" in text or "screen" in text or "lcd" in text):
         update_commands(lcd_message="")
         return "Display message cleared."
-    if ("buzzer" in text or "alarm" in text) and ("off" in text or "stop" in text or "silence" in text):
-        update_commands(buzzer=False)
-        return "Buzzer turned off."
-    if ("buzzer" in text or "alarm" in text) and "on" in text.split():
-        update_commands(buzzer=True)
-        return "Buzzer turned on."
-    if "manual" in text:
-        update_commands(mode="manual")
-        return "Manual mode on. The website now controls the buzzer."
-    if "auto" in text:
-        update_commands(mode="auto")
-        return "Automatic mode on. The system reacts to the sensors."
+    if "test" in text and ("alarm" in text or "buzzer" in text):
+        update_commands(test_alarm=True)
+        return "Testing the alarm."
+    if any(w in text for w in ("re-arm", "rearm", "arm", "unmute", "turn on")) and ("alarm" in text or "buzzer" in text) \
+            and not any(w in text for w in ("silence", "mute ", "stop", "off")):
+        update_commands(silenced=False)
+        return "Alarm re-armed."
+    if any(w in text for w in ("silence", "mute", "stop", "quiet", "off")) and ("alarm" in text or "buzzer" in text):
+        update_commands(silenced=True)
+        return "Alarm silenced until the kitchen is safe again."
     if "status" in text or "temperature" in text:
         r = latest_reading()
         return status_sentence(r) if r else "There are no readings yet."
@@ -164,6 +162,8 @@ def live_panel():
         st.warning("⚠️ WARNING: high temperature or unusual light")
     else:
         st.success("✅ SAFE: everything looks normal")
+    if status != "SAFE" and get_commands().get("silenced"):
+        st.info("🔕 Alarm silenced from the website. It re-arms once the kitchen has been safe for 30 seconds.")
 
     c1, c2, c3, c4, c5 = st.columns(5)
     temp = reading.get("temperature")
@@ -203,27 +203,34 @@ def dashboard_page():
 def control_page():
     cmd = get_commands()
 
-    st.subheader("Mode")
-    mode = st.radio(
-        "How should the system behave?",
-        ["auto", "manual"],
-        index=0 if cmd["mode"] == "auto" else 1,
-        format_func=lambda m: "Automatic: react to sensors" if m == "auto" else "Manual: I control the buzzer",
-        horizontal=True,
-    )
-    if mode != cmd["mode"]:
-        update_commands(mode=mode)
-        st.toast(f"Mode set to {mode}")
+    reading = latest_reading()
+    status = (reading or {}).get("status") or "SAFE"
 
-    st.subheader("Buzzer")
-    b1, b2, b3 = st.columns([1, 1, 3])
-    if b1.button("Buzzer ON", type="primary", width="stretch"):
-        update_commands(buzzer=True)
-        st.toast("Buzzer ON sent")
-    if b2.button("Buzzer OFF", width="stretch"):
-        update_commands(buzzer=False)
-        st.toast("Buzzer OFF sent")
-    b3.caption("In automatic mode, Buzzer ON is an alarm test. In manual mode it switches the alarm itself.")
+    st.subheader("Alarm")
+    if status == "SAFE":
+        st.success("✅ No alarm right now.")
+    elif cmd.get("silenced"):
+        st.info("🔕 The alarm is silenced. The LCD and this website still show the alert. "
+                "It re-arms once the kitchen has been safe for 30 seconds.")
+    else:
+        st.error(f"🚨 Alarm is sounding ({status}).")
+
+    a1, a2, a3, a4 = st.columns([1, 1, 1, 3])
+    if a1.button("🔕 Silence alarm", type="primary", width="stretch",
+                 disabled=(status == "SAFE" or bool(cmd.get("silenced")))):
+        if update_commands(silenced=True):
+            st.toast("Alarm silenced")
+            st.rerun()
+    if a2.button("🔔 Re-arm alarm", width="stretch", disabled=not cmd.get("silenced")):
+        if update_commands(silenced=False):
+            st.toast("Alarm re-armed")
+            st.rerun()
+    if a3.button("🧪 Test alarm", width="stretch"):
+        if update_commands(test_alarm=True):
+            st.toast("Test sent: the buzzer beeps for 1.5 seconds")
+    a4.caption("Silence stops the buzzer during a false alarm, e.g. a torch or sunlight on the flame sensor. "
+               "Re-arm turns the alarm back on (it also re-arms by itself after 30 s of SAFE). "
+               "Test alarm checks that the buzzer works, like the test button on a smoke detector.")
 
     st.subheader("Kitchen display (LCD)")
     with st.form("lcd"):
@@ -239,8 +246,7 @@ def control_page():
         st.toast("Message cleared")
 
     st.subheader("🎙️ Voice commands")
-    st.caption("Try: “buzzer on”, “buzzer off”, “manual mode”, “auto mode”, "
-               "“message check the stove”, “clear display”, “status”.")
+    st.caption("Try: “silence alarm”, “re-arm alarm”, “test alarm”, “message check the stove”, “clear display”, “status”.")
     audio = st.audio_input("Record a command")
     if audio is not None:
         digest = hashlib.md5(audio.getvalue()).hexdigest()
