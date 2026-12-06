@@ -1,0 +1,5 @@
+streamlit>=1.50
+supabase>=2.4
+pandas
+gTTS
+SpeechRecognition
