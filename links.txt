@@ -1,0 +1,5 @@
+Web application: https://sohibjon-0703-smart-kitchen-streamlit-appapp-fi6p1e.streamlit.app/
+
+git repo link: https://github.com/Sohibjon-0703/smart-kitchen.git
+
+Circuit link: https://app.cirkitdesigner.com/project/27148286-f870-4f93-b659-8e09568d464b
